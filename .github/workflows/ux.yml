@@ -1,0 +1,23 @@
+name: UX portability
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  mock:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go build ./...
+      - run: go test ./...
+      - run: go vet ./...
+      - run: go run ./cmd/uxbench --pairs 1 --out uxbench.json --require-clean
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: uxbench-${{ matrix.os }}
+          path: uxbench.json

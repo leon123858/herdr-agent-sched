@@ -32,3 +32,8 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+/agentsched
+/uxbench.json
+/ollama-warm.json
+/ollama-cold.json

@@ -1,0 +1,27 @@
+id = "agent.schedule"
+name = "Agent Scheduler"
+version = "0.1.0"
+min_herdr_version = "0.9.3"
+description = "Schedule model requests using Herdr agent lifecycle events"
+platforms = ["linux"]
+
+[[build]]
+command = ["go", "build", "-o", "./agentsched", "."]
+
+[[panes]]
+id = "scheduler"
+title = "Agent Scheduler"
+placement = "tab"
+command = ["./agentsched", "serve", "--herdr-plugin"]
+
+[[events]]
+on = "pane.agent_status_changed"
+command = ["./agentsched", "herdr-callback"]
+
+[[events]]
+on = "pane.exited"
+command = ["./agentsched", "herdr-callback"]
+
+[[events]]
+on = "pane.closed"
+command = ["./agentsched", "herdr-callback"]
