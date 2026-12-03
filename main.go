@@ -257,6 +257,12 @@ func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Durat
 			http.Error(w, "model required", 400)
 			return
 		}
+		for _, name := range []string{"X-Agent-ID", "X-Session-ID", "X-Run-ID"} {
+			if values := r.Header.Values(name); len(values) > 0 && !validID(values[0]) {
+				http.Error(w, "invalid identity", 409)
+				return
+			}
+		}
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		p := &pending{Request: Request{Identity: Identity{r.Header.Get("X-Agent-ID"), r.Header.Get("X-Session-ID"), r.Header.Get("X-Run-ID")}, Model: model.Model, Body: body}, ctx: ctx, cancel: cancel, ready: make(chan int, 1)}
@@ -318,7 +324,7 @@ func serve(args []string) error {
 	wait := f.Duration("queue-timeout", 5*time.Minute, "queue timeout")
 	inference := f.Duration("inference-timeout", 10*time.Minute, "inference timeout")
 	lease := f.Duration("lease", 2*time.Minute, "run heartbeat lease, 0 disables")
-	policy := f.String("policy", "run_to_idle", "initial policy")
+	policy := f.String("policy", defaultPolicy, "initial policy")
 	classifierURL := f.String("classifier-url", "", "optional classification API base")
 	classifierModel := f.String("classifier-model", "", "optional classification model")
 	if err := f.Parse(args); err != nil {

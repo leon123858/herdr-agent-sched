@@ -62,6 +62,7 @@ type pending struct {
 	classificationKeyReady bool
 }
 type Snapshot struct {
+	rrOrder  []string
 	Owner    string         `json:"owner"`
 	Runs     map[string]Run `json:"runs"`
 	Pending  []Request      `json:"pending"`
@@ -80,7 +81,9 @@ type Decision struct {
 type Policy interface{ Decide(Snapshot) Decision }
 type builtin string
 
-var policies = map[string]Policy{"fifo": builtin("fifo"), "run_to_idle": builtin("run_to_idle"), "classify": builtin("classify")}
+const defaultPolicy = "rr"
+
+var policies = map[string]Policy{"rr": builtin("rr"), "fifo": builtin("fifo"), "run_to_idle": builtin("run_to_idle"), "classify": builtin("classify")}
 
 func (p builtin) Decide(s Snapshot) Decision {
 	d := Decision{Reason: "waiting for upstream capacity"}
@@ -89,6 +92,9 @@ func (p builtin) Decide(s Snapshot) Decision {
 	}
 	if s.Capacity == 0 {
 		return d
+	}
+	if p == "rr" {
+		return roundRobin(s)
 	}
 	q := s.Pending
 	if p == "classify" {
@@ -172,12 +178,35 @@ func (p builtin) Decide(s Snapshot) Decision {
 	return d
 }
 
+// An empty agent ID denotes the shared anonymous group.
+func roundRobin(s Snapshot) Decision {
+	groups := make(map[string][]uint64)
+	for _, r := range s.Pending {
+		groups[r.Agent] = append(groups[r.Agent], r.ID)
+	}
+	order := slices.Clone(s.rrOrder)
+	d := Decision{Reason: "no pending requests"}
+	for len(order) > 0 && len(d.Admit) < s.Capacity {
+		agent := order[0]
+		order = order[1:]
+		requests := groups[agent]
+		d.Admit = append(d.Admit, requests[0])
+		d.Reason = "admitted by rr"
+		if len(requests) > 1 {
+			groups[agent] = requests[1:]
+			order = append(order, agent)
+		}
+	}
+	return d
+}
+
 type Scheduler struct {
 	herdr                 *herdrRuntime
 	mu                    sync.Mutex
 	runs                  map[string]*Run
 	agents                map[string]int
 	queue                 []*pending
+	rrOrder               []string
 	flight                map[uint64]*pending
 	owner, policy, reason string
 	limit, queueLimit     int
@@ -187,7 +216,7 @@ type Scheduler struct {
 }
 
 func newScheduler(limit, queue int, lease time.Duration) *Scheduler {
-	return &Scheduler{runs: map[string]*Run{}, agents: map[string]int{}, flight: map[uint64]*pending{}, limit: limit, queueLimit: queue, lease: lease, policy: "run_to_idle"}
+	return &Scheduler{runs: map[string]*Run{}, agents: map[string]int{}, flight: map[uint64]*pending{}, limit: limit, queueLimit: queue, lease: lease, policy: defaultPolicy}
 }
 func validID(s string) bool {
 	return len(s) > 0 && len(s) <= 256 && !strings.ContainsAny(s, " /\t\r\n")
@@ -207,7 +236,7 @@ func (s *Scheduler) identify(i Identity) (*Run, error) {
 	return r, nil
 }
 func (s *Scheduler) snapshot() Snapshot {
-	out := Snapshot{Owner: s.owner, Runs: map[string]Run{}, Capacity: s.limit - len(s.flight), Policy: s.policy, Reason: s.reason, Agents: map[string]int{}, Lease: s.lease.String()}
+	out := Snapshot{rrOrder: slices.Clone(s.rrOrder), Owner: s.owner, Runs: map[string]Run{}, Capacity: s.limit - len(s.flight), Policy: s.policy, Reason: s.reason, Agents: map[string]int{}, Lease: s.lease.String()}
 	for k, v := range s.agents {
 		out.Agents[k] = v
 	}
@@ -235,6 +264,29 @@ func (s *Scheduler) snapshot() Snapshot {
 	sort.Slice(out.InFlight, func(i, j int) bool { return out.InFlight[i].ID < out.InFlight[j].ID })
 	return out
 }
+func (s *Scheduler) syncRROrder() {
+	queued := make(map[string]bool)
+	for _, p := range s.queue {
+		queued[p.Agent] = true
+	}
+	s.rrOrder = slices.DeleteFunc(s.rrOrder, func(agent string) bool {
+		return !queued[agent]
+	})
+	for _, agent := range s.rrOrder {
+		delete(queued, agent)
+	}
+	for _, p := range s.queue {
+		if queued[p.Agent] {
+			s.rrOrder = append(s.rrOrder, p.Agent)
+			delete(queued, p.Agent)
+		}
+	}
+}
+
+func acceptsAnonymous(policy string) bool {
+	return policy == "rr" || policy == "fifo"
+}
+
 func (s *Scheduler) dispatch() {
 	for i := len(s.queue) - 1; i >= 0; i-- {
 		p := s.queue[i]
@@ -250,6 +302,9 @@ func (s *Scheduler) dispatch() {
 	if s.policy == "classify" {
 		s.classify()
 	}
+	if s.policy == "rr" {
+		s.syncRROrder()
+	}
 	d := policies[s.policy].Decide(s.snapshot())
 	if d.Owner == "" || (s.runs[d.Owner] != nil && s.runs[d.Owner].State == "active") {
 		s.owner = d.Owner
@@ -260,32 +315,47 @@ func (s *Scheduler) dispatch() {
 			break
 		}
 		for i, p := range s.queue {
-			if p.ID != id || p.ctx.Err() != nil || !time.Now().Before(p.queuedUntil) || s.runs[p.Run].State != "active" {
+			if p.ID != id || p.ctx.Err() != nil || !time.Now().Before(p.queuedUntil) || (p.Run != "" && s.runs[p.Run].State != "active") {
 				continue
 			}
 			s.queue = slices.Delete(s.queue, i, i+1)
 			s.flight[id] = p
+			if s.policy == "rr" {
+				group := slices.Index(s.rrOrder, p.Agent)
+				s.rrOrder = append(slices.Delete(s.rrOrder, group, group+1), p.Agent)
+			}
 			p.ready <- 200
 			break
 		}
+	}
+	if s.policy == "rr" {
+		s.syncRROrder()
 	}
 }
 func (s *Scheduler) enqueue(p *pending) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	anonymous := p.Identity == (Identity{})
+	if anonymous && !acceptsAnonymous(s.policy) {
+		return 409, errors.New("policy requires request identity; switch to rr or fifo")
+	}
 	if len(s.queue) >= s.queueLimit {
 		s.dispatch()
 		if len(s.queue) >= s.queueLimit && (s.policy != "run_to_idle" || len(s.flight) >= s.limit) {
 			return 429, errors.New("queue full")
 		}
 	}
+	var r *Run
 	_, existed := s.runs[p.Run]
-	r, err := s.identify(p.Identity)
-	if err != nil {
-		return 409, err
-	}
-	if r.State != "active" {
-		return 409, errors.New("terminal run")
+	if !anonymous {
+		var err error
+		r, err = s.identify(p.Identity)
+		if err != nil {
+			return 409, err
+		}
+		if r.State != "active" {
+			return 409, errors.New("terminal run")
+		}
 	}
 	s.next++
 	p.ID = s.next
@@ -295,12 +365,14 @@ func (s *Scheduler) enqueue(p *pending) (int, error) {
 		// An over-limit candidate is accepted only if it can dispatch immediately.
 		s.queue[len(s.queue)-1] = nil
 		s.queue = s.queue[:len(s.queue)-1]
-		if !existed {
+		if r != nil && !existed {
 			delete(s.runs, p.Run)
 		}
 		return 429, errors.New("queue full")
 	}
-	r.Seen = time.Now()
+	if r != nil {
+		r.Seen = time.Now()
+	}
 	return 200, nil
 }
 func (s *Scheduler) done(p *pending) {
@@ -370,6 +442,15 @@ func (s *Scheduler) event(e Event) error {
 			return errors.New("policy unavailable")
 		}
 		if s.policy != e.Target {
+			if !acceptsAnonymous(e.Target) {
+				s.dispatch() // Drop canceled or expired requests before checking the queue.
+				for _, p := range s.queue {
+					if p.Run == "" {
+						return errors.New("anonymous requests still queued; retry after they dispatch")
+					}
+				}
+			}
+			s.rrOrder = nil
 			s.policy = e.Target
 			s.owner = ""
 		}

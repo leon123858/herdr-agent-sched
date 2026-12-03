@@ -24,6 +24,14 @@ go build -o agentsched .
 ./agentsched serve --listen 127.0.0.1:8787 --concurrency 2
 ```
 
+將任一 OpenAI-compatible client 的 API base URL 設為
+`http://127.0.0.1:8787/v1`，即可透過預設的 `rr` 策略使用全域併發限制。
+OpenCode 與 Pi 也可只設定 provider，不載入 adapter。所有無標記請求共用一組，
+組內依入隊順序派送，因此只有無標記流量時，派送順序與 FIFO 相同。
+
+升級後若要保留跨工具呼叫的服務權，請使用 `serve --policy run_to_idle`，
+並繼續載入對應的宿主 adapter。
+
 在另一個終端執行以下命令。Go module 也可直接以 `go run .` 執行。
 
 ```sh
@@ -57,15 +65,19 @@ base_url = "http://127.0.0.1:8000/v1"
 | Run | 一次宿主執行或觸發端交辦，可橫跨多次模型請求、工具、重試與等待。 |
 | Request | scheduler 為每個接納的 HTTP 請求配置流水號，回應含 `X-Request-ID`。 |
 
-Chat 請求需要 `X-Agent-ID`、`X-Session-ID`、`X-Run-ID`。這些標頭與輸入的 `X-Request-ID` 在轉發前移除。原始 JSON bytes、model、工具欄位、回應狀態、錯誤和 SSE 會轉發。模型清單可透過 `GET /v1/models` 查詢，獨立於 chat 併發。
+帶身分的 Chat 請求須同時提供 `X-Agent-ID`、`X-Session-ID`、`X-Run-ID`。
+`rr` 與 `fifo` 也接受三個標頭都省略的請求。這些請求只分配 Request ID，
+不建立 Run，在狀態輸出中的 Agent、Session、Run 欄位為空。這些標頭與輸入的 `X-Request-ID` 在轉發前移除。原始 JSON bytes、model、工具欄位、回應狀態、錯誤和 SSE 會轉發。模型清單可透過 `GET /v1/models` 查詢，獨立於 chat 併發。
 
 第一個 chat 請求可以先建立暫定 Run，晚到的 `start` 可補任務描述、parent、pane。重送 `start` 不會清空原資料。相同 Run ID 配上不同 Agent 或 Session 會收到 409。未知 Run 的 `end`、`fail`、`abort` 建立終止紀錄。程序存活期間，晚到的事件不能復活終止 Run，晚到的 chat 收到 409。Run 正常結束時已送出的 HTTP 可繼續完成，失敗與中止會取消在途請求。
 
 ## 排程與管理
 
+- `rr`（預設）依完整 Agent ID 分組，無標記請求共用一組。每輪從下一個有待派送請求的組別放行一筆，組內遵循 FIFO。
 - `run_to_idle` 在有可派送容量時，由待派送請求選出 owner。工具執行期間即使 upstream 空閒，owner 仍保留服務權。owner 明確等待子 Run 時，子 Run 及其遞迴依賴可取得名額，等待中的父 Run 暫停送出新請求。parent 只表示來源。
 - `fifo` 依排隊序放行，有容量時可以同時派送多個 Run。相同 Run 的多個就緒請求可佔用多個名額。併發大於一時，網路與宿主工作執行緒可能影響 Gateway 觀察到的抵達順序。
-- priority 越大越先選，同分使用請求入隊順序。Run 值優先於角色預設。更新即重新評估，`run_to_idle` 的既有 owner 保持其服務權。切換策略時清除既有 owner，已在途請求繼續佔用名額。
+- 在 `run_to_idle` 與 `classify` 中，priority 越大越先選，同分使用請求入隊順序。Run 值優先於角色預設。更新即重新評估，`run_to_idle` 的既有 owner 保持其服務權。切換策略時清除既有 owner，已在途請求繼續佔用名額。
+- `run_to_idle` 與 `classify` 要求完整身分。無標記請求會收到 HTTP 409，可切回 `rr` 或 `fifo`。已有無標記請求排隊時，切換到這兩個進階策略會收到 409，待請求派送後即可重試。
 - wait 是集合，重複加入與解除可重送。加入時雙方必須已是 active，循環遭拒。子 Run 結束、中止、失敗或失聯會解除所有指向它的 wait，結果與失敗通知由觸發端處理。
 
 ```sh

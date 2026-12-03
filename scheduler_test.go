@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -24,7 +25,7 @@ type response struct {
 	body string
 }
 
-func fixture(t *testing.T, limit int) (*Scheduler, *httptest.Server, <-chan arrival) {
+func fixture(t *testing.T, limit int, policy ...string) (*Scheduler, *httptest.Server, <-chan arrival) {
 	t.Helper()
 	received := make(chan arrival, 20)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +61,9 @@ func fixture(t *testing.T, limit int) (*Scheduler, *httptest.Server, <-chan arri
 		}
 	}))
 	s := newScheduler(limit, 32, time.Minute)
+	if len(policy) > 0 {
+		s.policy = policy[0]
+	}
 	u, _ := url.Parse(up.URL + "/v1")
 	front := httptest.NewServer(handler(s, u, 5*time.Second, 5*time.Second))
 	t.Cleanup(func() { front.CloseClientConnections(); front.Close(); up.CloseClientConnections(); up.Close() })
@@ -72,10 +76,12 @@ func submit(t *testing.T, front *httptest.Server, run, model string) (context.Ca
 	t.Cleanup(cancel)
 	body, _ := json.Marshal(map[string]string{"model": model, "unknown": "preserved"})
 	req, _ := http.NewRequestWithContext(ctx, "POST", front.URL+"/v1/chat/completions", bytes.NewReader(body))
-	i := id(run)
-	req.Header.Set("X-Agent-ID", i.Agent)
-	req.Header.Set("X-Session-ID", i.Session)
-	req.Header.Set("X-Run-ID", i.Run)
+	if run != "" {
+		i := id(run)
+		req.Header.Set("X-Agent-ID", i.Agent)
+		req.Header.Set("X-Session-ID", i.Session)
+		req.Header.Set("X-Run-ID", i.Run)
+	}
 	req.Header.Set("Authorization", "Bearer client-test-token")
 	responses := make(chan *http.Response, 1)
 	go func() { res, _ := front.Client().Do(req); responses <- res }()
@@ -134,7 +140,7 @@ func complete(t *testing.T, responses <-chan *http.Response) response {
 	return response{res.StatusCode, string(body)}
 }
 func TestRunToIdleDemo(t *testing.T) {
-	s, front, received := fixture(t, 1)
+	s, front, received := fixture(t, 1, "run_to_idle")
 	_, a1 := submit(t, front, "A", "A1")
 	a := observed(t, received, "A1")
 	_, b := submit(t, front, "B", "B")
@@ -172,7 +178,7 @@ func TestRunToIdleDemo(t *testing.T) {
 	}
 }
 func TestWaitParallelCancelAndReap(t *testing.T) {
-	s, front, received := fixture(t, 2)
+	s, front, received := fixture(t, 2, "run_to_idle")
 	cancelA, a := submit(t, front, "A", "A")
 	first := observed(t, received, "A")
 	_, a2 := submit(t, front, "A", "A2")
@@ -221,7 +227,7 @@ func TestWaitParallelCancelAndReap(t *testing.T) {
 	complete(t, unrelated)
 }
 func TestPrioritySwitchAndErrors(t *testing.T) {
-	s, front, received := fixture(t, 1)
+	s, front, received := fixture(t, 1, "run_to_idle")
 	_, one := submit(t, front, "A", "A")
 	current := observed(t, received, "A")
 	_, b := submit(t, front, "B", "B")
@@ -250,7 +256,7 @@ func TestPrioritySwitchAndErrors(t *testing.T) {
 }
 
 func TestClassificationLateAndCached(t *testing.T) {
-	s, front, received := fixture(t, 1)
+	s, front, received := fixture(t, 1, "run_to_idle")
 	input := make(chan string, 4)
 	release := make(chan struct{})
 	classifier := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -313,6 +319,7 @@ func TestNonStreamingAndQueueTimeout(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	s := newScheduler(1, 2, time.Minute)
+	s.policy = "run_to_idle"
 	u, _ := url.Parse(upstream.URL + "/v1")
 	front := httptest.NewServer(handler(s, u, 50*time.Millisecond, time.Second))
 	t.Cleanup(front.Close)
@@ -337,6 +344,7 @@ func TestNonStreamingAndQueueTimeout(t *testing.T) {
 
 func TestFullQueueAllowsOwnerAndDependency(t *testing.T) {
 	s := newScheduler(1, 1, time.Minute)
+	s.policy = "run_to_idle"
 	id := func(run string) Identity { return Identity{Agent: "worker", Session: "session", Run: run} }
 	request := func(run string) *pending {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -390,5 +398,109 @@ func TestPolicySkipsIneligibleRequests(t *testing.T) {
 	s.Pending = []Request{request(1, "child", "normal"), request(2, "parent", ""), request(3, "other", "normal")}
 	if d := builtin("classify").Decide(s); len(d.Admit) != 1 || d.Admit[0] != 3 {
 		t.Fatalf("classification bypassed priority: %+v", d)
+	}
+}
+
+func TestAnonymousChat(t *testing.T) {
+	s, front, received := fixture(t, 1)
+	_, first := submit(t, front, "", "first")
+	a := observed(t, received, "first")
+	res := take(t, first)
+	if res == nil || res.StatusCode != 200 || res.Header.Get("X-Request-ID") == "" {
+		t.Fatalf("unexpected response: %v", res)
+	}
+	firstChunk := make([]byte, len("data: first\n\n"))
+	if _, err := io.ReadFull(res.Body, firstChunk); err != nil || string(firstChunk) != "data: first\n\n" {
+		t.Fatalf("first SSE chunk: %q, %v", firstChunk, err)
+	}
+	s.mu.Lock()
+	snapshot := s.snapshot()
+	s.mu.Unlock()
+	if snapshot.Policy != "rr" || len(snapshot.Runs) != 0 || len(snapshot.InFlight) != 1 || snapshot.Capacity != 0 {
+		t.Fatalf("unexpected state: %+v", snapshot)
+	}
+	_, second := submit(t, front, "", "second")
+	stateWhenQueued := func(s Snapshot) bool { return len(s.Pending) == 1 && len(s.InFlight) == 1 }
+	// Keep the first stream open until the second request is queued.
+	state(t, s, stateWhenQueued)
+	close(a.release)
+	res.Body.Close()
+	close(observed(t, received, "second").release)
+	if got := complete(t, second); got.code != 200 {
+		t.Fatal(got)
+	}
+
+	event(t, s, Event{Action: "policy", Target: "run_to_idle"})
+	_, rejected := submit(t, front, "", "rejected")
+	if got := complete(t, rejected); got.code != 409 || !bytes.Contains([]byte(got.body), []byte("rr or fifo")) {
+		t.Fatal(got)
+	}
+	for _, agent := range []string{"", "partial"} {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"demo"}`))
+		req.Header.Set("X-Agent-ID", agent)
+		rec := httptest.NewRecorder()
+		handler(s, nil, time.Second, time.Second).ServeHTTP(rec, req)
+		if rec.Code != 409 || rec.Body.String() != "invalid identity\n" {
+			t.Fatalf("partial identity: %d %s", rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestRoundRobinMixedQueue(t *testing.T) {
+	s := newScheduler(1, 16, time.Minute)
+	add := func(agent, run string) *pending {
+		var identity Identity
+		if agent != "" {
+			identity = Identity{agent, "session", run}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		p := &pending{Request: Request{Identity: identity}, ctx: ctx, cancel: cancel,
+			ready: make(chan int, 1), queuedUntil: time.Now().Add(time.Minute)}
+		if _, err := s.enqueue(p); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	blocker := add("", "")
+	first := add("agent-a", "a1")
+	second := add("agent-a", "a2")
+	anonymous := add("", "")
+	canceled := add("", "")
+	canceled.cancel()
+	expired := add("agent-b", "expired")
+	expired.queuedUntil = time.Now().Add(-time.Second)
+	third := add("agent-b", "b1")
+	last := add("", "")
+	if err := s.event(Event{Action: "policy", Target: "run_to_idle"}); err == nil || s.policy != "rr" {
+		t.Fatal("advanced policy accepted with anonymous work queued")
+	}
+	snapshot := s.snapshot()
+	snapshot.Capacity = 3
+	want := []uint64{first.ID, anonymous.ID, third.ID}
+	if decision := policies["rr"].Decide(snapshot); !slices.Equal(decision.Admit, want) {
+		t.Fatalf("dispatch order: got %v, want %v", decision.Admit, want)
+	}
+	s.limit = 3
+	s.done(blocker)
+	for i, p := range []*pending{first, anonymous, third} {
+		if take(t, p.ready) != 200 || s.flight[p.ID] != p {
+			t.Fatalf("request %d was not admitted in first dispatch", i)
+		}
+	}
+	if take(t, canceled.ready) != 499 || take(t, expired.ready) != 504 {
+		t.Fatal("canceled or expired request was dispatched")
+	}
+	s.done(first)
+	if take(t, second.ready) != 200 {
+		t.Fatal("agent A did not get its next turn")
+	}
+	s.done(third)
+	if take(t, last.ready) != 200 || len(s.rrOrder) != 0 {
+		t.Fatal("anonymous FIFO order or group cleanup failed")
+	}
+	event(t, s, Event{Action: "policy", Target: "run_to_idle"})
+	if s.flight[last.ID] != last || s.flight[anonymous.ID] != anonymous {
+		t.Fatal("strategy change interrupted in-flight anonymous work")
 	}
 }

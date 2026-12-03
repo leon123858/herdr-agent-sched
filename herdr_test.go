@@ -12,6 +12,7 @@ import (
 
 func TestHerdrRunLifecycle(t *testing.T) {
 	s := newScheduler(1, 10, time.Second)
+	s.policy = "run_to_idle"
 	var agent *herdrAgent
 	s.herdr = &herdrRuntime{socket: "session-a", lookup: func(context.Context, string) (*herdrAgent, error) {
 		return agent, nil
@@ -94,6 +95,7 @@ func TestHerdrRunLifecycle(t *testing.T) {
 
 func TestHerdrRegistrationRestoredByHeartbeat(t *testing.T) {
 	s := newScheduler(1, 10, 0)
+	s.policy = "run_to_idle"
 	seq := uint64(7)
 	current := &herdrAgent{Status: "working", Sequence: &seq}
 	s.herdr = &herdrRuntime{socket: "session-a", lookup: func(context.Context, string) (*herdrAgent, error) {
@@ -137,6 +139,7 @@ func TestHerdrRegistrationRestoredByHeartbeat(t *testing.T) {
 func TestHerdrSettledRunDoesNotBlockNextExecution(t *testing.T) {
 	for _, settleFirst := range []bool{true, false} {
 		s := newScheduler(1, 10, 0)
+		s.policy = "run_to_idle"
 		s.herdr = &herdrRuntime{socket: "socket"}
 		first := Identity{Agent: "worker", Session: "session", Run: "first"}
 		next := first
