@@ -23,14 +23,16 @@ type Run struct {
 	herdrSettled  bool
 	herdrBaseline *uint64
 	Identity
-	Pane      string          `json:"pane,omitempty"`
-	Parent    string          `json:"parent,omitempty"`
-	Task      string          `json:"-"`
-	Waits     map[string]bool `json:"waits_for"`
-	State     string          `json:"state"`
-	Priority  *int            `json:"override,omitempty"`
-	Effective int             `json:"priority"`
-	Seen      time.Time       `json:"last_seen"`
+	Pane       string          `json:"pane,omitempty"`
+	Parent     string          `json:"parent,omitempty"`
+	Task       string          `json:"-"`
+	Waits      map[string]bool `json:"waits_for"`
+	State      string          `json:"state"`
+	Priority   *int            `json:"override,omitempty"`
+	Effective  int             `json:"priority"`
+	Seen       time.Time       `json:"last_seen"`
+	StartedAt  time.Time       `json:"started_at"`
+	FinishedAt *time.Time      `json:"finished_at,omitempty"`
 }
 type Event struct {
 	herdrCurrent  *herdrAgent
@@ -227,7 +229,8 @@ func (s *Scheduler) identify(i Identity) (*Run, error) {
 	}
 	r := s.runs[i.Run]
 	if r == nil {
-		r = &Run{Identity: i, Waits: map[string]bool{}, State: "active", Seen: time.Now()}
+		now := time.Now()
+		r = &Run{Identity: i, Waits: map[string]bool{}, State: "active", Seen: now, StartedAt: now}
 		s.runs[i.Run] = r
 	}
 	if r.Identity != i {
@@ -387,6 +390,8 @@ func (s *Scheduler) done(p *pending) {
 	s.dispatch()
 }
 func (s *Scheduler) finish(r *Run, state string) {
+	now := time.Now()
+	r.FinishedAt = &now
 	r.State = state
 	clear(r.Waits)
 	for _, other := range s.runs {
