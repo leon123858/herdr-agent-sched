@@ -14,6 +14,8 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ARRIVALS = []
+MODEL = "gateway-model"
+API_KEY = "smoke-key"
 
 
 class Gateway(http.server.BaseHTTPRequestHandler):
@@ -21,7 +23,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         ARRIVALS.append((self.path, payload["model"]))
         self.assert_headers()
-        chunk = {"id": "smoke", "object": "chat.completion.chunk", "created": 1, "model": "gateway-model"}
+        chunk = {"id": "smoke", "object": "chat.completion.chunk", "created": 1, "model": MODEL}
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -34,7 +36,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
     def assert_headers(self):
         assert "X-Run-ID" not in self.headers
-        assert self.headers.get("Authorization") == "Bearer smoke-key"
+        assert self.headers.get("Authorization") == f"Bearer {API_KEY}"
 
     def log_message(self, *_):
         pass
@@ -117,11 +119,14 @@ def main():
             with http.server.HTTPServer(("127.0.0.1", 0), Gateway) as reservation:
                 port = reservation.server_port
             base = f"http://127.0.0.1:{port}"
-            config["providers"]["agentsched"]["settings"]["baseURL"] = base + "/v1"
+            provider = config["providers"]["agentsched"]
+            provider["settings"].update(baseURL=base + "/v1", apiKey=API_KEY)
+            provider["models"] = {MODEL: {"name": "Gateway model"}}
+            config["model"] = f"agentsched/{MODEL}"
             (work / "opencode.json").write_text(json.dumps(config))
             env = dict(os.environ, PWD=str(work), SCHED_URL=base, SCHED_AGENT_NAME="smoke", SCHED_PANE_ID="headless")
-            for name in ("AGENTSCHED_LOCAL_KEY", "OPENCODE_CONFIG", "SCHED_MODEL"):
-                env.pop(name, None)
+            env.pop("OPENCODE_CONFIG", None)
+            env.update(SCHED_MODEL=MODEL, SCHED_API_KEY=API_KEY)
             env["PI_CODING_AGENT_DIR"] = str(work / "pi")
             for key in ("CONFIG", "CACHE", "STATE", "DATA"):
                 env["XDG_" + key + "_HOME"] = str(work / key)
@@ -131,9 +136,8 @@ def main():
                     if name.startswith("HERDR_"):
                         env.pop(name)
             config_path = work / "setting.toml"
-            config_path.write_text('[upstream]\nmodel = "gateway-model"\napi_key = "smoke-key"\n')
-            scheduler = subprocess.Popen([binary, "serve", "--config", str(config_path), "--listen", f"127.0.0.1:{port}",
-                                          "--upstream", f"http://127.0.0.1:{gateway.server_port}/v1"], env=env)
+            config_path.write_text(f'[upstream]\nbase_url = "http://127.0.0.1:{gateway.server_port}"\n')
+            scheduler = subprocess.Popen([binary, "serve", "--config", str(config_path), "--listen", f"127.0.0.1:{port}"], env=env)
             try:
                 deadline = time.monotonic() + 10
                 while True:
@@ -152,6 +156,7 @@ def main():
                         project.mkdir()
                         pi_settings = json.loads((ROOT / "examples/pi-settings.json").read_text())
                         pi_settings["extensions"] = [str(ROOT / "adapters/pi/agentsched.ts")]
+                        pi_settings["defaultModel"] = MODEL
                         (project / "settings.json").write_text(json.dumps(pi_settings))
                         agent = [args.pi, "--approve", "--print", "--no-session"]
                     else:
@@ -163,7 +168,7 @@ def main():
                     pane = "headless"
                 status = json.loads(subprocess.check_output([binary, "status"], env=env, text=True))
                 print(json.dumps(status))
-                assert ARRIVALS and all(entry == ("/v1/chat/completions", "gateway-model") for entry in ARRIVALS), ARRIVALS
+                assert ARRIVALS and all(entry == ("/v1/chat/completions", MODEL) for entry in ARRIVALS), ARRIVALS
                 matching = [
                     run_id for run_id, run in status["runs"].items()
                     if run["agent"].startswith("smoke@") and run["state"] == "end"

@@ -275,7 +275,6 @@ func measure(ctx context.Context, binary string, sc scenario, mode string, limit
 			<-slots
 		}()
 		if proxy != nil {
-			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/v1")
 			for _, h := range []string{"X-Agent-ID", "X-Session-ID", "X-Run-ID", "X-Bench-Request"} {
 				r.Header.Del(h)
 			}
@@ -299,7 +298,7 @@ func measure(ctx context.Context, binary string, sc scenario, mode string, limit
 	if mode != "direct" {
 		var stop func()
 		var err error
-		base, stop, err = startScheduler(ctx, binary, gateway.URL+"/v1", mode, limit)
+		base, stop, err = startScheduler(ctx, binary, gateway.URL, mode, limit)
 		if err != nil {
 			return result, err
 		}
@@ -526,7 +525,7 @@ func run() error {
 	output := flag.String("out", "uxbench.json", "report path")
 	binary := flag.String("binary", "", "prebuilt agentsched binary (default: build current module)")
 	configPath := flag.String("config", "", "optional TOML settings for a real Gateway")
-	upstream := flag.String("upstream", "", "optional Ollama OpenAI base URL ending in /v1")
+	upstream := flag.String("upstream", "", "optional Ollama URL and path prefix")
 	model := flag.String("model", "mock", "Chat Completions model")
 	thermal := flag.String("thermal", "warm", "warm or cold (unload Ollama model before each trial)")
 	hardware := flag.String("hardware", "", "description of CPU, GPU and RAM")
@@ -554,8 +553,8 @@ func run() error {
 	if *upstream != "" {
 		var err error
 		backend, err = url.Parse(strings.TrimRight(strings.TrimSpace(*upstream), "/"))
-		if err != nil || (backend.Scheme != "http" && backend.Scheme != "https") || backend.Host == "" || backend.Path != "/v1" || backend.User != nil || backend.RawQuery != "" || *model == "mock" {
-			return errors.New("provide an HTTP(S) upstream ending in /v1 and an explicit model")
+		if err != nil || (backend.Scheme != "http" && backend.Scheme != "https") || backend.Host == "" || backend.User != nil || backend.RawQuery != "" || *model == "mock" {
+			return errors.New("provide an HTTP(S) Ollama URL and an explicit model")
 		}
 	}
 	if backend != nil && *cacheEntries > 0 {
@@ -594,8 +593,7 @@ func run() error {
 					mode := modes[(i+pair+1)%len(modes)]
 					ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 					if *thermal == "cold" {
-						endpoint := *backend
-						endpoint.Path = "/api/generate"
+						endpoint := backend.JoinPath("api", "generate")
 						res, err := post(ctx, endpoint.String(), map[string]any{"model": *model, "keep_alive": 0, "stream": false}, nil)
 						if err == nil {
 							_, err = io.Copy(io.Discard, res.Body)

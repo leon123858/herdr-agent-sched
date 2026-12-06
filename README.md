@@ -2,7 +2,7 @@
 
 讓 Herdr 裡的 agent 共用一個 OpenAI 相容的 Gateway，並集中排程模型推論。
 
-- 以全域併發上限控制同時送往 Gateway 的 Chat Completions。預設策略 `rr` 讓有排隊請求的 agent 輪流取得名額。
+- Chat Completions、Responses、Anthropic Messages 和 Completions 的 POST 請求共用全域併發上限。預設策略 `rr` 讓有排隊請求的 agent 輪流取得名額。其他 API 直接轉發。
 - Adapter 回報 Run 的開始、心跳和結束。每個 Run 可涵蓋多輪推論與工具呼叫。
 - 支援 FIFO、Run 服務權、優先權、依賴等待與選用的請求分類。可用 CLI 查看佇列、在途請求及派送原因。
 
@@ -43,6 +43,8 @@ flowchart LR
 (set -C; sed 's|../adapters/opencode|./adapters/opencode|' examples/opencode.json > opencode.json)
 ```
 
+在 `opencode.json` 的 `model` 與 provider 的 `models` 填入 Gateway 的模型 ID。有認證需求時，將 provider 的 `settings.apiKey` 設為 Gateway 金鑰。
+
 **Pi agent**
 
 ```sh
@@ -50,7 +52,7 @@ mkdir -p .pi
 cp -n examples/pi-settings.json .pi/settings.json
 ```
 
-首次執行 Pi 時，依提示信任本專案，Pi 就會載入 extension 和預設模型。
+將 `.pi/settings.json` 的 `defaultModel` 和環境變數 `SCHED_MODEL` 設為同一個 Gateway 模型 ID。有認證需求時，在 Pi 的環境中設定 `SCHED_API_KEY`。首次執行 Pi 時，依提示信任本專案以載入 extension。
 
 ### 2. 啟動 Herdr、scheduler plugin 和 OpenCode
 
@@ -65,17 +67,17 @@ go build -o ./agentsched . && herdr plugin link "$PWD"
 herdr plugin config-dir agent.schedule
 ```
 
-在輸出的目錄建立 `setting.toml`，填入 Gateway 位址及實際模型 ID。兩種 adapter 會使用同一份設定。
+在輸出的目錄建立 `setting.toml`，填入 Gateway 主機網址與併發上限。
 
 ```toml
 [herdr]
 concurrency = 2
 
 [upstream]
-base_url = "http://127.0.0.1:8000/v1"
-model = "demo"
-# api_key = "你的 Gateway Bearer token"
+base_url = "http://127.0.0.1:8000"
 ```
+
+Scheduler 會在 `base_url` 後接上 agent 送來的完整路徑。例如 `base_url = "https://gateway.example/api"` 會將 `/v1/messages` 送到 `https://gateway.example/api/v1/messages`。模型 ID、認證、query 與請求內容由 agent 提供並原樣轉發。既有 agent 也可以只更改 provider 的 URL，並透過預設的 `rr` 排程。
 
 ```sh
 herdr plugin pane open --plugin agent.schedule --entrypoint scheduler --no-focus
@@ -90,4 +92,4 @@ opencode --standalone
 
 在 repo 根目錄執行 `./agentsched status` 查看 Run、佇列和在途請求。用 `./agentsched explain RUN_ID` 查看派送原因，或用 `./agentsched policy list` 查看可切換的策略。
 
-預設使用本機 scheduler `127.0.0.1:8787`，基本用法無需設定環境變數。更改 Gateway、模型或併發數時，編輯 Herdr plugin 的 `setting.toml`，再關閉並重新開啟 scheduler pane。
+預設使用本機 scheduler `127.0.0.1:8787`。更改 Gateway 或併發數時，編輯 Herdr plugin 的 `setting.toml`，再關閉並重新開啟 scheduler pane。模型與認證在 agent 端設定。

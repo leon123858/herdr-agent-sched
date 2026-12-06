@@ -3,11 +3,11 @@ import { lifecycle } from "../lifecycle.mjs";
 
 export default function agentsched(pi: ExtensionAPI) {
   const sched = lifecycle();
-  const model = process.env.SCHED_MODEL ?? "agentsched-default";
+  const model = process.env.SCHED_MODEL ?? "demo";
   pi.registerProvider("agentsched", {
     name: "Agent Scheduler",
     baseUrl: new URL("/v1", sched.base).href,
-    apiKey: "agentsched-local",
+    apiKey: process.env.SCHED_API_KEY ? "$SCHED_API_KEY" : "local",
     api: "openai-completions",
     headers: { "x-agentsched-provider": "agentsched" },
     models: [{

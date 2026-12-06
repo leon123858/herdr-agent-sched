@@ -23,7 +23,6 @@ import (
 )
 
 const maxBody = 8 << 20
-const defaultModelAlias = "agentsched-default"
 
 var noRedirect = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
@@ -117,18 +116,14 @@ func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
 }
-func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Duration, config settings.Upstream) http.Handler {
+func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Duration) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(upstream)
-			p.Out.URL.Path = strings.TrimRight(upstream.Path, "/") + strings.TrimPrefix(p.In.URL.Path, "/v1")
-			p.Out.URL.RawPath = ""
+			p.Out.URL.RawQuery = p.In.URL.RawQuery
 			for _, k := range []string{"X-Agent-ID", "X-Session-ID", "X-Run-ID", "X-Request-ID"} {
 				p.Out.Header.Del(k)
-			}
-			if config.APIKey != "" {
-				p.Out.Header.Set("Authorization", "Bearer "+config.APIKey)
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -245,32 +240,20 @@ func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Durat
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
-	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
+	forward := func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), inference)
 		defer cancel()
 		proxy.ServeHTTP(w, r.WithContext(ctx))
-	})
-	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+	}
+	schedule := func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 		if err != nil {
-			http.Error(w, "cannot read chat request", 413)
+			http.Error(w, "cannot read inference request", 413)
 			return
 		}
 		var model struct{ Model string }
-		if json.Unmarshal(body, &model) != nil || model.Model == "" {
-			http.Error(w, "model required", 400)
-			return
-		}
-		forwardBody := body
-		if model.Model == defaultModelAlias {
-			model.Model = config.Model
-			if model.Model == "" {
-				model.Model = "demo"
-			}
-			var fields map[string]json.RawMessage
-			_ = json.Unmarshal(body, &fields) // The request was validated above.
-			fields["model"], _ = json.Marshal(model.Model)
-			forwardBody, _ = json.Marshal(fields)
+		if json.Unmarshal(body, &model) != nil {
+			model.Model = ""
 		}
 		for _, name := range []string{"X-Agent-ID", "X-Session-ID", "X-Run-ID"} {
 			if values := r.Header.Values(name); len(values) > 0 && !validID(values[0]) {
@@ -314,14 +297,25 @@ func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Durat
 			http.Error(w, "run canceled", 409)
 			return
 		}
-		inferenceCtx, stop := context.WithTimeout(ctx, inference)
-		defer stop()
-		r = r.WithContext(inferenceCtx)
-		r.Body = io.NopCloser(bytes.NewReader(forwardBody))
-		r.ContentLength = int64(len(forwardBody))
-		proxy.ServeHTTP(w, r)
+		r = r.WithContext(ctx)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.ContentLength = int64(len(body))
+		forward(w, r)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
+			mux.ServeHTTP(w, r)
+			return
+		}
+		if r.Method == http.MethodPost {
+			switch r.URL.Path {
+			case "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/completions":
+				schedule(w, r)
+				return
+			}
+		}
+		forward(w, r)
 	})
-	return mux
 }
 func env(k, fallback string) string {
 	if v := os.Getenv(k); v != "" {
@@ -334,8 +328,8 @@ func serve(args []string) error {
 	plugin := f.Bool("herdr-plugin", false, "enable Herdr plugin callbacks")
 	listen := f.String("listen", "127.0.0.1:8787", "HTTP listen address")
 	configPath := f.String("config", settings.DefaultPath, "TOML settings file (empty to skip)")
-	upstream := f.String("upstream", "", "override gateway API base")
-	limit := f.Int("concurrency", 1, "upstream chat concurrency")
+	upstream := f.String("upstream", "", "override gateway URL and optional path prefix")
+	limit := f.Int("concurrency", 1, "upstream inference concurrency")
 	queue := f.Int("queue", 128, "pending limit")
 	wait := f.Duration("queue-timeout", 5*time.Minute, "queue timeout")
 	inference := f.Duration("inference-timeout", 10*time.Minute, "inference timeout")
@@ -421,7 +415,7 @@ func serve(args []string) error {
 		return err
 	}
 	log.Printf("agentsched listening on %s", listener.Addr())
-	server := &http.Server{Addr: *listen, Handler: handler(s, u, *wait, *inference, config.Upstream), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second}
+	server := &http.Server{Addr: *listen, Handler: handler(s, u, *wait, *inference), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second}
 	return server.Serve(listener)
 }
 func cli(args []string) error {

@@ -1,12 +1,12 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "agentsched/agentsched-default",
+  "model": "agentsched/demo",
   "providers": {
     "agentsched": {
       "name": "Agent Scheduler",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": { "baseURL": "http://127.0.0.1:8787/v1", "apiKey": "local" },
-      "models": { "agentsched-default": { "name": "Gateway model" } }
+      "models": { "demo": { "name": "Gateway model" } }
     }
   },
   "plugins": ["../adapters/opencode"]

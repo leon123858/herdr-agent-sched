@@ -10,12 +10,10 @@ import (
 )
 
 const DefaultPath = "setting.toml"
-const DefaultUpstream = "http://127.0.0.1:8000/v1"
+const DefaultUpstream = "http://127.0.0.1:8000"
 
 type Upstream struct {
 	BaseURL string `toml:"base_url"`
-	Model   string `toml:"model"`
-	APIKey  string `toml:"api_key"`
 }
 
 type Settings struct {
@@ -44,6 +42,5 @@ func Load(path string, allowMissing bool) (Settings, error) {
 		return Settings{}, fmt.Errorf("%s: invalid TOML settings", path)
 	}
 	config.Upstream.BaseURL = strings.TrimSpace(config.Upstream.BaseURL)
-	config.Upstream.Model = strings.TrimSpace(config.Upstream.Model)
 	return config, nil
 }
