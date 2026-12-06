@@ -3,8 +3,7 @@ import { lifecycle } from "../lifecycle.mjs";
 
 export default function agentsched(pi: ExtensionAPI) {
   const sched = lifecycle();
-  const model = process.env.SCHED_MODEL;
-  if (!model) throw new Error("Set SCHED_MODEL to a Gateway model ID");
+  const model = process.env.SCHED_MODEL ?? "agentsched-default";
   pi.registerProvider("agentsched", {
     name: "Agent Scheduler",
     baseUrl: new URL("/v1", sched.base).href,

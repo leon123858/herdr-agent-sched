@@ -23,6 +23,7 @@ import (
 )
 
 const maxBody = 8 << 20
+const defaultModelAlias = "agentsched-default"
 
 var noRedirect = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
@@ -116,7 +117,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
 }
-func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Duration) http.Handler {
+func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Duration, config settings.Upstream) http.Handler {
 	proxy := &httputil.ReverseProxy{
 		FlushInterval: -1,
 		Rewrite: func(p *httputil.ProxyRequest) {
@@ -125,6 +126,9 @@ func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Durat
 			p.Out.URL.RawPath = ""
 			for _, k := range []string{"X-Agent-ID", "X-Session-ID", "X-Run-ID", "X-Request-ID"} {
 				p.Out.Header.Del(k)
+			}
+			if config.APIKey != "" {
+				p.Out.Header.Set("Authorization", "Bearer "+config.APIKey)
 			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -257,6 +261,17 @@ func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Durat
 			http.Error(w, "model required", 400)
 			return
 		}
+		forwardBody := body
+		if model.Model == defaultModelAlias {
+			model.Model = config.Model
+			if model.Model == "" {
+				model.Model = "demo"
+			}
+			var fields map[string]json.RawMessage
+			_ = json.Unmarshal(body, &fields) // The request was validated above.
+			fields["model"], _ = json.Marshal(model.Model)
+			forwardBody, _ = json.Marshal(fields)
+		}
 		for _, name := range []string{"X-Agent-ID", "X-Session-ID", "X-Run-ID"} {
 			if values := r.Header.Values(name); len(values) > 0 && !validID(values[0]) {
 				http.Error(w, "invalid identity", 409)
@@ -302,7 +317,8 @@ func handler(s *Scheduler, upstream *url.URL, queueTimeout, inference time.Durat
 		inferenceCtx, stop := context.WithTimeout(ctx, inference)
 		defer stop()
 		r = r.WithContext(inferenceCtx)
-		r.Body = io.NopCloser(bytes.NewReader(body))
+		r.Body = io.NopCloser(bytes.NewReader(forwardBody))
+		r.ContentLength = int64(len(forwardBody))
 		proxy.ServeHTTP(w, r)
 	})
 	return mux
@@ -350,6 +366,18 @@ func serve(args []string) error {
 	if *plugin && config.Herdr.Listen != "" {
 		*listen = config.Herdr.Listen
 	}
+	if *plugin {
+		explicit := false
+		f.Visit(func(option *flag.Flag) {
+			explicit = explicit || option.Name == "concurrency"
+		})
+		if !explicit {
+			*limit = 2
+			if config.Herdr.Concurrency != nil {
+				*limit = *config.Herdr.Concurrency
+			}
+		}
+	}
 	base := strings.TrimSpace(*upstream)
 	if base == "" {
 		base = config.Upstream.BaseURL
@@ -393,7 +421,7 @@ func serve(args []string) error {
 		return err
 	}
 	log.Printf("agentsched listening on %s", listener.Addr())
-	server := &http.Server{Addr: *listen, Handler: handler(s, u, *wait, *inference), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second}
+	server := &http.Server{Addr: *listen, Handler: handler(s, u, *wait, *inference, config.Upstream), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second}
 	return server.Serve(listener)
 }
 func cli(args []string) error {

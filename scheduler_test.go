@@ -11,8 +11,11 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"agentsched/internal/settings"
 )
 
 type arrival struct {
@@ -65,7 +68,7 @@ func fixture(t *testing.T, limit int, policy ...string) (*Scheduler, *httptest.S
 		s.policy = policy[0]
 	}
 	u, _ := url.Parse(up.URL + "/v1")
-	front := httptest.NewServer(handler(s, u, 5*time.Second, 5*time.Second))
+	front := httptest.NewServer(handler(s, u, 5*time.Second, 5*time.Second, settings.Upstream{}))
 	t.Cleanup(func() { front.CloseClientConnections(); front.Close(); up.CloseClientConnections(); up.Close() })
 	return s, front, received
 }
@@ -255,6 +258,51 @@ func TestPrioritySwitchAndErrors(t *testing.T) {
 	}
 }
 
+func TestClassificationUsesOriginalModelAliasRequest(t *testing.T) {
+	const gatewayModel = "gateway-model"
+	body := fmt.Sprintf(`{"model":%q,"tools":[{"type":"function","function":{"name":"tool","description":%q}}],"messages":[{"role":"user","content":"urgent task at the end"}]}`,
+		defaultModelAlias, strings.Repeat("x", classificationInputLimit+1))
+	classified, forwarded := make(chan string, 1), make(chan string, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var chat struct {
+			Model    string
+			Messages []struct{ Content string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&chat); err != nil {
+			t.Error(err)
+			http.Error(w, "invalid chat", http.StatusBadRequest)
+			return
+		}
+		if chat.Model == "classifier" {
+			classified <- chat.Messages[1].Content
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"urgent"}}]}`)
+			return
+		}
+		forwarded <- chat.Model
+	}))
+	defer backend.Close()
+	upstream, _ := url.Parse(backend.URL)
+	s := newScheduler(1, 32, time.Minute)
+	s.classifier = &Classifier{base: backend.URL, model: "classifier", cache: map[[32]byte]string{}, active: map[[32]byte]bool{}}
+	event(t, s, Event{Action: "policy", Target: "classify"})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	identity := id("A")
+	req.Header.Set("X-Agent-ID", identity.Agent)
+	req.Header.Set("X-Session-ID", identity.Session)
+	req.Header.Set("X-Run-ID", identity.Run)
+	rec := httptest.NewRecorder()
+	handler(s, upstream, time.Second, time.Second, settings.Upstream{Model: gatewayModel}).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chat returned %d: %s", rec.Code, rec.Body)
+	}
+	if got := take(t, classified); !strings.Contains(got, "urgent task at the end") {
+		t.Fatal("classifier lost the latest user message")
+	}
+	if got := take(t, forwarded); got != gatewayModel {
+		t.Fatalf("forwarded model = %q, want %q", got, gatewayModel)
+	}
+}
+
 func TestClassificationLateAndCached(t *testing.T) {
 	s, front, received := fixture(t, 1, "run_to_idle")
 	input := make(chan string, 4)
@@ -321,7 +369,7 @@ func TestNonStreamingAndQueueTimeout(t *testing.T) {
 	s := newScheduler(1, 2, time.Minute)
 	s.policy = "run_to_idle"
 	u, _ := url.Parse(upstream.URL + "/v1")
-	front := httptest.NewServer(handler(s, u, 50*time.Millisecond, time.Second))
+	front := httptest.NewServer(handler(s, u, 50*time.Millisecond, time.Second, settings.Upstream{}))
 	t.Cleanup(front.Close)
 	_, a := submit(t, front, "A", "A")
 	if got := complete(t, a); got.code != 200 || !bytes.Contains([]byte(got.body), []byte("call-1")) {
@@ -439,7 +487,7 @@ func TestAnonymousChat(t *testing.T) {
 		req := httptest.NewRequest("POST", "/v1/chat/completions", bytes.NewBufferString(`{"model":"demo"}`))
 		req.Header.Set("X-Agent-ID", agent)
 		rec := httptest.NewRecorder()
-		handler(s, nil, time.Second, time.Second).ServeHTTP(rec, req)
+		handler(s, nil, time.Second, time.Second, settings.Upstream{}).ServeHTTP(rec, req)
 		if rec.Code != 409 || rec.Body.String() != "invalid identity\n" {
 			t.Fatalf("partial identity: %d %s", rec.Code, rec.Body)
 		}

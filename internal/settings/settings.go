@@ -12,13 +12,18 @@ import (
 const DefaultPath = "setting.toml"
 const DefaultUpstream = "http://127.0.0.1:8000/v1"
 
+type Upstream struct {
+	BaseURL string `toml:"base_url"`
+	Model   string `toml:"model"`
+	APIKey  string `toml:"api_key"`
+}
+
 type Settings struct {
 	Herdr struct {
-		Listen string `toml:"listen"`
+		Listen      string `toml:"listen"`
+		Concurrency *int   `toml:"concurrency"`
 	} `toml:"herdr"`
-	Upstream struct {
-		BaseURL string `toml:"base_url"`
-	} `toml:"upstream"`
+	Upstream Upstream `toml:"upstream"`
 }
 
 func Load(path string, allowMissing bool) (Settings, error) {
@@ -39,5 +44,6 @@ func Load(path string, allowMissing bool) (Settings, error) {
 		return Settings{}, fmt.Errorf("%s: invalid TOML settings", path)
 	}
 	config.Upstream.BaseURL = strings.TrimSpace(config.Upstream.BaseURL)
+	config.Upstream.Model = strings.TrimSpace(config.Upstream.Model)
 	return config, nil
 }

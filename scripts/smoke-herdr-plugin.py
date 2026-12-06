@@ -16,8 +16,10 @@ with tempfile.TemporaryDirectory(prefix="agentsched-plugin-") as tmp:
     root = pathlib.Path(tmp)
     manifest = root / "plugin"
     manifest.mkdir()
-    shutil.copyfile(ROOT / "herdr-plugin.toml", manifest / "herdr-plugin.toml")
-    subprocess.run(["go", "build", "-o", manifest / "agentsched", "."], cwd=ROOT, check=True)
+    for name in ("herdr-plugin.toml", "go.mod", "go.sum", "main.go", "scheduler.go", "herdr.go"):
+        shutil.copyfile(ROOT / name, manifest / name)
+    shutil.copytree(ROOT / "internal", manifest / "internal")
+    subprocess.run(["go", "build", "-o", "./agentsched", "."], cwd=manifest, check=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -47,7 +49,7 @@ with tempfile.TemporaryDirectory(prefix="agentsched-plugin-") as tmp:
         assert not linked["result"]["plugin"].get("warnings"), linked
         config = pathlib.Path(subprocess.check_output(command + ["plugin", "config-dir", "agent.schedule"], env=env, text=True).strip())
         config.mkdir(parents=True, exist_ok=True)
-        (config / "setting.toml").write_text(f'[herdr]\nlisten = "127.0.0.1:{port}"\n')
+        (config / "setting.toml").write_text(f'[herdr]\nlisten = "127.0.0.1:{port}"\nconcurrency = 3\n')
         run("workspace", "create", "--cwd", tmp, "--label", "smoke")
         panes = run("pane", "list")
         pane = panes["result"]["panes"][0]["pane_id"]
@@ -58,7 +60,7 @@ with tempfile.TemporaryDirectory(prefix="agentsched-plugin-") as tmp:
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=1) as res:
                 return json.load(res)
-        wait(lambda: get("/admin/status"))
+        assert wait(lambda: get("/admin/status"))["capacity"] == 3
         socket_path = str(pathlib.Path(env["XDG_CONFIG_HOME"]) / "herdr/sessions/agentsched-plugin-smoke/herdr.sock")
         def state(status):
             print(run("pane", "report-agent", "--source", "smoke", "--agent", "smoke", "--state", status, pane))

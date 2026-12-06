@@ -21,7 +21,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         ARRIVALS.append((self.path, payload["model"]))
         self.assert_headers()
-        chunk = {"id": "smoke", "object": "chat.completion.chunk", "created": 1, "model": "demo"}
+        chunk = {"id": "smoke", "object": "chat.completion.chunk", "created": 1, "model": "gateway-model"}
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -34,6 +34,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
 
     def assert_headers(self):
         assert "X-Run-ID" not in self.headers
+        assert self.headers.get("Authorization") == "Bearer smoke-key"
 
     def log_message(self, *_):
         pass
@@ -63,7 +64,7 @@ def herdr_prompt(env, work, base):
             print(output)
             return json.loads(output)
         pane_env = []
-        for key in ("PATH", "OPENCODE_CONFIG", "SCHED_URL", "SCHED_AGENT_NAME", "AGENTSCHED_LOCAL_KEY",
+        for key in ("PATH", "SCHED_URL", "SCHED_AGENT_NAME",
                     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"):
             pane_env.extend(("--env", f"{key}={env[key]}"))
         workspace = run("workspace", "create", "--cwd", str(work), "--label", "agentsched-smoke", *pane_env)
@@ -118,9 +119,10 @@ def main():
             base = f"http://127.0.0.1:{port}"
             config["providers"]["agentsched"]["settings"]["baseURL"] = base + "/v1"
             (work / "opencode.json").write_text(json.dumps(config))
-            env = dict(os.environ, SCHED_URL=base, OPENCODE_CONFIG=str(work / "opencode.json"), AGENTSCHED_LOCAL_KEY="local", SCHED_AGENT_NAME="smoke", SCHED_PANE_ID="headless")
+            env = dict(os.environ, PWD=str(work), SCHED_URL=base, SCHED_AGENT_NAME="smoke", SCHED_PANE_ID="headless")
+            for name in ("AGENTSCHED_LOCAL_KEY", "OPENCODE_CONFIG", "SCHED_MODEL"):
+                env.pop(name, None)
             env["PI_CODING_AGENT_DIR"] = str(work / "pi")
-            env["SCHED_MODEL"] = "demo"
             for key in ("CONFIG", "CACHE", "STATE", "DATA"):
                 env["XDG_" + key + "_HOME"] = str(work / key)
             if args.herdr:
@@ -128,7 +130,9 @@ def main():
                 for name in tuple(env):
                     if name.startswith("HERDR_"):
                         env.pop(name)
-            scheduler = subprocess.Popen([binary, "serve", "--config=", "--listen", f"127.0.0.1:{port}",
+            config_path = work / "setting.toml"
+            config_path.write_text('[upstream]\nmodel = "gateway-model"\napi_key = "smoke-key"\n')
+            scheduler = subprocess.Popen([binary, "serve", "--config", str(config_path), "--listen", f"127.0.0.1:{port}",
                                           "--upstream", f"http://127.0.0.1:{gateway.server_port}/v1"], env=env)
             try:
                 deadline = time.monotonic() + 10
@@ -144,10 +148,14 @@ def main():
                     pane = herdr_prompt(env, work, base)
                 else:
                     if args.pi:
-                        agent = [args.pi, "--print", "--no-session", "-e", str(ROOT / "adapters/pi/agentsched.ts"),
-                                 "--model", "agentsched/demo"]
+                        project = work / ".pi"
+                        project.mkdir()
+                        pi_settings = json.loads((ROOT / "examples/pi-settings.json").read_text())
+                        pi_settings["extensions"] = [str(ROOT / "adapters/pi/agentsched.ts")]
+                        (project / "settings.json").write_text(json.dumps(pi_settings))
+                        agent = [args.pi, "--approve", "--print", "--no-session"]
                     else:
-                        agent = ["opencode", "run", "--standalone", "--model", "agentsched/demo"]
+                        agent = ["opencode", "run", "--standalone"]
                     proc = subprocess.run([*agent, "Say SCHED_SMOKE_OK"], env=env, cwd=work,
                                           timeout=90, check=True, text=True, stdout=subprocess.PIPE)
                     print(proc.stdout)
@@ -155,7 +163,7 @@ def main():
                     pane = "headless"
                 status = json.loads(subprocess.check_output([binary, "status"], env=env, text=True))
                 print(json.dumps(status))
-                assert ARRIVALS and all(entry == ("/v1/chat/completions", "demo") for entry in ARRIVALS), ARRIVALS
+                assert ARRIVALS and all(entry == ("/v1/chat/completions", "gateway-model") for entry in ARRIVALS), ARRIVALS
                 matching = [
                     run_id for run_id, run in status["runs"].items()
                     if run["agent"].startswith("smoke@") and run["state"] == "end"

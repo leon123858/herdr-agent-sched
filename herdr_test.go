@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"testing"
 	"time"
+
+	"agentsched/internal/settings"
 )
 
 func TestHerdrRunLifecycle(t *testing.T) {
@@ -107,7 +109,7 @@ func TestHerdrRegistrationRestoredByHeartbeat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	admin := handler(s, target, time.Second, time.Second)
+	admin := handler(s, target, time.Second, time.Second, settings.Upstream{})
 	post := func(action string) {
 		t.Helper()
 		data, err := json.Marshal(Event{Action: action, Identity: id, Pane: "w1:p1", HerdrSocket: "session-a"})

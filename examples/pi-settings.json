@@ -1,0 +1,5 @@
+{
+  "extensions": ["../adapters/pi/agentsched.ts"],
+  "defaultProvider": "agentsched",
+  "defaultModel": "agentsched-default"
+}
